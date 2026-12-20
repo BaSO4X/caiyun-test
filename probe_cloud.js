@@ -164,17 +164,27 @@ function makeTestFile(dir, mb) {
   const p = path.join(dir, `_speedtest_${Date.now()}.bin`);
   const fd = fs.openSync(p, 'w');
   try {
-    const buf = crypto.randomBytes(Math.min(8 * 1048576, size));
-    let written = 0;
-    while (written < size) {
-      const n = Math.min(buf.length, size - written);
-      fs.writeSync(fd, buf, 0, n);
-      written += n;
-      // 每 32MB fsync 一次，避免脏页堆积把 swap 压崩
-      if (written % (32 * 1048576) < buf.length) {
-        try { fs.fsyncSync(fd); } catch {}
-      }
+    // 不用 crypto.randomBytes：容器里熵池可能未初始化，会阻塞数分钟。
+    // 内容只要"唯一"即可避免秒传，伪随机足够。用 xorshift 快速填充。
+    const CHUNK = Math.min(4 * 1048576, size);
+    const buf = Buffer.allocUnsafe(CHUNK);
+    let state = (Date.now() ^ (process.pid * 2654435761)) >>> 0 || 1;
+    for (let i = 0; i < CHUNK; i += 4) {
+      state ^= state << 13; state >>>= 0;
+      state ^= state >>> 17;
+      state ^= state << 5;  state >>>= 0;
+      buf[i] = state & 0xff;
+      if (i + 1 < CHUNK) buf[i + 1] = (state >>> 8) & 0xff;
+      if (i + 2 < CHUNK) buf[i + 2] = (state >>> 16) & 0xff;
+      if (i + 3 < CHUNK) buf[i + 3] = (state >>> 24) & 0xff;
     }
+    let written = 0;
+    for (; written < size; written += CHUNK) {
+      const n = Math.min(CHUNK, size - written);
+      fs.writeSync(fd, buf, 0, n);
+    }
+    // 只在最后 fsync 一次，保证数据真正落盘（不影响计速）
+    try { fs.fsyncSync(fd); } catch {}
   } finally {
     fs.closeSync(fd);
   }

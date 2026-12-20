@@ -1,0 +1,18 @@
+name: diagnose
+
+on:
+  workflow_dispatch:
+
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@main
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: 数据面 vs 控制面诊断
+        env:
+          CAIYUN_CONFIG_JSON: ${{ secrets.CAIYUN_CONFIG_JSON }}
+        run: node diagnose.js
