@@ -43,8 +43,10 @@ jobs:
       - name: 最大化构建环境
         uses: easimon/maximize-build-space@master
         with:
-          swap-size-mb: 8192
-          root-reserve-mb: 8192
+          # 上传测试不需要 swap（纯 IO 等待，不耗 CPU），
+          # 8G swap 会把磁盘吃到只剩 2G，反而让测试文件写不进去
+          swap-size-mb: 0
+          root-reserve-mb: 4096
           temp-reserve-mb: 2048
           remove-dotnet: 'true'
           remove-android: 'true'
@@ -108,11 +110,18 @@ jobs:
         run: |
           SIZE_MB=${{ inputs.test_size_mb }}
           F="testfile-${SIZE_MB}mb-$(date +%s).bin"
-          # 一次性生成随机内容再按需截取，避免循环 cat 的 syscall 开销
-          # 用 openssl 做主源（/dev/urandom 在上限上有阻塞风险）
+          AVAIL=$(df -Pm . | awk 'NR==2{print $4}')
+          echo "当前可用空间: ${AVAIL}MB，需要 ${SIZE_MB}MB"
+          if [ "$AVAIL" -lt $((SIZE_MB + 200)) ]; then
+            echo "::warning::磁盘不足，缩小测试文件到 $((AVAIL - 200))MB"
+            SIZE_MB=$((AVAIL - 200))
+            [ "$SIZE_MB" -lt 20 ] && { echo "::error::可用空间太少，无法测试"; exit 1; }
+            F="testfile-${SIZE_MB}mb-$(date +%s).bin"
+          fi
           BYTES=$((SIZE_MB * 1048576))
           head -c "$BYTES" /dev/urandom > "$F"
           echo "file=$F" >> "$GITHUB_OUTPUT"
+          echo "size_mb=$SIZE_MB" >> "$GITHUB_OUTPUT"
           ls -lh "$F"
           sha256sum "$F" | tee sha.txt
           echo "实际字节: $(stat -c%s "$F")"

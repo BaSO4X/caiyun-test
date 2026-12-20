@@ -146,17 +146,38 @@ async function probeRtt(host, rounds = 6) {
 
 // ───────────────────────── 测速 ─────────────────────────
 function makeTestFile(dir, mb) {
-  const p = path.join(dir, `_speedtest_${Date.now()}.bin`);
   const size = mb * 1048576;
-  const fd = fs.openSync(p, 'w');
-  const buf = crypto.randomBytes(8 * 1048576);
-  let written = 0;
-  while (written < size) {
-    const n = Math.min(buf.length, size - written);
-    fs.writeSync(fd, buf, 0, n);
-    written += n;
+  // 剩余空间预检：留 300MB 余量给 /tmp 其他文件与 swap
+  let freeBytes = null;
+  try {
+    if (typeof fs.statfsSync === 'function') {
+      const st = fs.statfsSync(dir);
+      freeBytes = st.bavail * st.bsize;
+    }
+  } catch {}
+  if (freeBytes !== null && freeBytes < size + 300 * 1048576) {
+    throw new Error(
+      `磁盘空间不足：需要 ${mb}MB + 300MB 余量，当前仅 ${(freeBytes / 1048576).toFixed(0)}MB 可用（${dir}）`
+    );
   }
-  fs.closeSync(fd);
+
+  const p = path.join(dir, `_speedtest_${Date.now()}.bin`);
+  const fd = fs.openSync(p, 'w');
+  try {
+    const buf = crypto.randomBytes(Math.min(8 * 1048576, size));
+    let written = 0;
+    while (written < size) {
+      const n = Math.min(buf.length, size - written);
+      fs.writeSync(fd, buf, 0, n);
+      written += n;
+      // 每 32MB fsync 一次，避免脏页堆积把 swap 压崩
+      if (written % (32 * 1048576) < buf.length) {
+        try { fs.fsyncSync(fd); } catch {}
+      }
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
   return p;
 }
 
@@ -245,7 +266,14 @@ function runUpload(file, conc) {
     const tmpdir = fs.mkdtempSync(path.join(os.tmpdir(), 'caiyun-bench-'));
     try {
       for (const conc of levels) {
-        const f = makeTestFile(tmpdir, sizeMB);
+        let f = null;
+        try {
+          f = makeTestFile(tmpdir, sizeMB);
+        } catch (e) {
+          console.log(`  ✖ 并发 ${String(conc).padStart(3)}: 跳过 —— ${e.message}`);
+          result.bench.push({ conc, code: -1, error: e.message, mbps: null });
+          continue;
+        }
         process.stdout.write(`  ▶ 并发 ${String(conc).padStart(3)} … `);
         const r = await runUpload(f, conc);
         result.bench.push(r);
@@ -253,8 +281,9 @@ function runUpload(file, conc) {
         if (r.mbps) {
           process.stdout.write(`\r  ✔ 并发 ${String(conc).padStart(3)}: ${r.sec.toFixed(1)}s  ${r.mbps.toFixed(2)} MB/s (${r.mbpsBits.toFixed(0)} Mbps)  complete=${r.complete}   \n`);
         } else {
+          // 失败时总是打印尾部，CI 里没开 CAIYUN_DEBUG 也能定位
           process.stdout.write(`\r  ✖ 并发 ${String(conc).padStart(3)}: 失败 exit=${r.code}\n`);
-          if (process.env.CAIYUN_DEBUG) console.log(r.tail);
+          if (r.tail) console.log('    ' + r.tail.split('\n').filter(Boolean).slice(-3).join('\n    '));
         }
         await new Promise(r => setTimeout(r, 3000));
       }
