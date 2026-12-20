@@ -1,0 +1,167 @@
+# 移动云盘上传 —— 公开仓库测试
+#
+# 环境刻意与 marble_rom_build/build.yml 对齐：
+#   runs-on: ubuntu-latest
+#   easimon/maximize-build-space@master（同参数）
+#   actions/checkout@main
+#   Asia/Shanghai 时区
+#
+# Secret: CAIYUN_CONFIG_JSON（整份 config.json）
+#
+# 本 workflow 只做两件事：
+#   1) 探测 runner 硬件 + 阶梯测速，定出这台机器的最优并发
+#   2) 生成一个指定大小的测试文件，用最优并发上传并校验
+
+name: caiyun-upload-test
+
+on:
+  workflow_dispatch:
+    inputs:
+      test_size_mb:
+        description: "测试文件大小 (MB)"
+        required: false
+        default: "300"
+      concurrency:
+        description: "并发数；auto = 测速自动定"
+        required: false
+        default: "auto"
+      do_bench:
+        description: "是否先阶梯测速"
+        type: choice
+        options: ["true", "false"]
+        default: "true"
+      parent:
+        description: "云端目录 fileId（/ 为根）"
+        required: false
+        default: "/"
+
+jobs:
+  test-upload:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: 最大化构建环境
+        uses: easimon/maximize-build-space@master
+        with:
+          swap-size-mb: 8192
+          root-reserve-mb: 8192
+          temp-reserve-mb: 2048
+          remove-dotnet: 'true'
+          remove-android: 'true'
+          remove-haskell: 'true'
+          remove-codeql: 'true'
+
+      - name: 检出仓库文件
+        uses: actions/checkout@main
+
+      - name: 准备所需环境
+        run: |
+          sudo timedatectl set-timezone Asia/Shanghai
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends coreutils
+          echo "时区: $(date)"
+
+      - name: 准备 Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      # ── 1) 硬件 + 网络探测 ────────────────────────────────────
+      - name: 探测 Runner 硬件与网络
+        env:
+          CAIYUN_CONFIG_JSON: ${{ secrets.CAIYUN_CONFIG_JSON }}
+        run: |
+          node probe_cloud.js --json probe.json
+          echo "===== probe.json ====="
+          cat probe.json
+
+      # ── 2) 阶梯测速 ───────────────────────────────────────────
+      - name: 阶梯测速
+        if: ${{ inputs.do_bench == 'true' }}
+        env:
+          CAIYUN_CONFIG_JSON: ${{ secrets.CAIYUN_CONFIG_JSON }}
+        run: |
+          node probe_cloud.js --bench auto --size 200 --json bench.json
+          echo "===== bench.json ====="
+          cat bench.json
+
+      # ── 3) 定并发 ─────────────────────────────────────────────
+      - name: 确定并发数
+        id: pick
+        run: |
+          CONC="${{ inputs.concurrency }}"
+          if [ "$CONC" = "auto" ] || [ -z "$CONC" ]; then
+            if [ -f bench.json ]; then
+              CONC=$(node -e "const j=require('./bench.json');console.log(j.best?j.best.conc:j.suggestion.recommend)")
+            elif [ -f probe.json ]; then
+              CONC=$(node -e "console.log(require('./probe.json').suggestion.recommend)")
+            else
+              CONC=64
+            fi
+          fi
+          echo "concurrency=$CONC" >> "$GITHUB_OUTPUT"
+          echo "最终并发: $CONC"
+
+      # ── 4) 造测试文件 ─────────────────────────────────────────
+      - name: 生成测试文件
+        id: mk
+        run: |
+          SIZE_MB=${{ inputs.test_size_mb }}
+          F="testfile-${SIZE_MB}mb-$(date +%s).bin"
+          # 一次性生成随机内容再按需截取，避免循环 cat 的 syscall 开销
+          # 用 openssl 做主源（/dev/urandom 在上限上有阻塞风险）
+          BYTES=$((SIZE_MB * 1048576))
+          head -c "$BYTES" /dev/urandom > "$F"
+          echo "file=$F" >> "$GITHUB_OUTPUT"
+          ls -lh "$F"
+          sha256sum "$F" | tee sha.txt
+          echo "实际字节: $(stat -c%s "$F")"
+
+      # ── 5) 上传（裸测，不含扫描时间）──────────────────────────
+      - name: 上传到移动云盘
+        env:
+          CAIYUN_CONFIG_JSON: ${{ secrets.CAIYUN_CONFIG_JSON }}
+        run: |
+          set -e
+          F="${{ steps.mk.outputs.file }}"
+          CONC="${{ steps.pick.outputs.concurrency }}"
+          echo "上传 $F  并发 $CONC"
+          START=$(date +%s)
+          node caiyun_up.js "$F" \
+            --concurrency "$CONC" \
+            --parent "${{ inputs.parent }}" \
+            --no-resume | tee upload.log
+          END=$(date +%s)
+          echo "总墙钟: $((END-START))s"
+
+      # ── 6) 汇总 ───────────────────────────────────────────────
+      - name: 写入汇总
+        if: always()
+        run: |
+          echo "## 测试结果" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "| 项目 | 值 |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| --- | --- |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| 并发 | ${{ steps.pick.outputs.concurrency }} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| 文件大小 | ${{ inputs.test_size_mb }} MB |" >> "$GITHUB_STEP_SUMMARY"
+          grep -E '上传完成' upload.log >> "$GITHUB_STEP_SUMMARY" || true
+          echo "| 内容SHA256 | \`$(cut -d' ' -f1 sha.txt)\` |" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 清理凭据残留
+        if: always()
+        run: |
+          rm -f config.json *.caiyun-upload.json
+          echo 已清理
+
+      - name: 保存日志
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-logs
+          path: |
+            upload.log
+            probe.json
+            bench.json
+            sha.txt
+          if-no-files-found: ignore
+          retention-days: 7
